@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <title>SILANSIA Automated Test Runner</title>
+  <style>
+    body { font-family: "Segoe UI", sans-serif; padding: 24px; background: #f8fafc; color: #0f172a; }
+    .pass { color: #15803d; font-weight: 700; }
+    .fail { color: #b91c1c; font-weight: 700; }
+    .summary { padding: 14px 18px; border-radius: 10px; margin-bottom: 18px; font-weight: 700; }
+    .summary.ok { background: #dcfce7; color: #14532d; }
+    .summary.bad { background: #fee2e2; color: #7f1d1d; }
+    li { margin: 6px 0; }
+  </style>
+</head>
+<body>
+  <h1>SILANSIA — Suite Uji Otomatis</h1>
+  <div id="summary" class="summary">Menjalankan pengujian...</div>
+  <ul id="results"></ul>
+
+  <script defer src="../js/core/utils.js"></script>
+  <script defer src="../js/core/db.js"></script>
+  <script defer src="../js/core/clinical-rules.js"></script>
+  <script defer src="../js/core/auth.js"></script>
+  <script defer src="../js/core/seed.js"></script>
+  <script defer src="../js/core/export-pdf.js"></script>
+  <script defer src="../js/core/export-excel.js"></script>
+
+  <script>
+    window.addEventListener('DOMContentLoaded', async () => {
+      const NS = window.SILANSIA;
+      const resultsEl = document.getElementById('results');
+      const summaryEl = document.getElementById('summary');
+      let passed = 0;
+      let failed = 0;
+
+      function assert(cond, label) {
+        const li = document.createElement('li');
+        if (cond) {
+          passed += 1;
+          li.innerHTML = `<span class="pass">[PASS]</span> ${label}`;
+        } else {
+          failed += 1;
+          li.innerHTML = `<span class="fail">[FAIL]</span> ${label}`;
+        }
+        resultsEl.appendChild(li);
+      }
+
+      try {
+        // 1. Clinical Rules Tests
+        assert(NS.clinical.calcImt(60, 160) === 23.4, 'Perhitungan IMT 60kg/160cm = 23.4');
+        assert(NS.clinical.classifyBP(118, 76).status === 'hijau', 'TD 118/76 -> hijau (Normal)');
+        assert(NS.clinical.classifyBP(134, 84).status === 'kuning', 'TD 134/84 -> kuning (Pra-Hipertensi)');
+        assert(NS.clinical.classifyBP(145, 92).status === 'merah', 'TD 145/92 -> merah (Hipertensi)');
+        assert(NS.clinical.classifyGula(195, 'GDS').status === 'kuning', 'GDS 195 -> kuning');
+        assert(NS.clinical.classifyGula(205, 'GDS').status === 'merah', 'GDS 205 -> merah');
+        assert(NS.clinical.classifyGula(128, 'GDP').status === 'merah', 'GDP 128 -> merah');
+        assert(NS.clinical.classifyAsamUrat(6.5, 'P').status === 'kuning', 'Asam Urat 6.5 (P) -> kuning');
+        assert(NS.clinical.classifyAsamUrat(6.5, 'L').status === 'hijau', 'Asam Urat 6.5 (L) -> hijau');
+        assert(NS.clinical.classifyKolesterol(242).status === 'merah', 'Kolesterol 242 -> merah');
+
+        const evalMerah = NS.clinical.evaluateExam({
+          ttv: { sistolik: 150, diastolik: 95, spo2: 98 },
+          antropometri: { bb: 60, tb: 160, lingkarPerut: 92 },
+          lab: { jenisGula: 'GDS', gulaDarah: 110, asamUrat: 5.0, kolesterol: 180 },
+          skriningKemenkes: {
+            skilas: { kognitif: true, mobilisasi: true },
+            aksLevel: 'ringan'
+          }
+        }, 'L');
+        assert(evalMerah.overallStatus === 'merah' && evalMerah.rekomendasiTindakLanjut.perluTindakLanjut === true,
+          'Evaluasi gabungan dengan TD tinggi memicu status merah & rekomendasi tindak lanjut');
+        assert(evalMerah.statusPerParam.lingkarPerut.status === 'kuning' && evalMerah.kemenkes.positifCount === 2,
+          'Evaluasi Kemenkes mendeteksi obesitas sentral & 2 temuan SKILAS');
+
+        // 1b. Diet & Home Safety Evaluators
+        const dietSehat = NS.clinical.evaluateDailyDiet([
+          { catalogId: 'nasi_merah', kategori: 'karbo', tag: 'sehat' },
+          { catalogId: 'sayur_hijau', kategori: 'sayur', tag: 'sehat' },
+          { catalogId: 'lauk_sehat', kategori: 'protein', tag: 'sehat' },
+          { catalogId: 'buah_segar', kategori: 'buah', tag: 'sehat' }
+        ], ['Hipertensi']);
+        assert(dietSehat.status === 'sehat', 'Evaluasi pola makan seimbang menghasilkan status Sehat');
+
+        const dietKurang = NS.clinical.evaluateDailyDiet([
+          { catalogId: 'gorengan', kategori: 'lemak', tag: 'kurang' },
+          { catalogId: 'makanan_asin', kategori: 'natrium', tag: 'kurang' }
+        ], ['Hipertensi']);
+        assert(dietKurang.status === 'kurang', 'Evaluasi pola makan tinggi garam & gorengan menghasilkan status Kurang Sehat');
+
+        const safetyRes = NS.clinical.evaluateHomeSafety({ km_keset: true, km_pegangan: true });
+        assert(safetyRes.amanCount === 2 && safetyRes.status === 'merah',
+          'Evaluasi keamanan rumah menghitung skor & mendeteksi risiko rawan jatuh');
+
+        // 2. IndexedDB v2, Seed & Auth Tests
+        await NS.db.open();
+        await NS.seed.ensureSeeded();
+        const lansiaAll = await NS.db.getAll('lansia_profiles');
+        assert(lansiaAll.length >= 6, 'Seed data lansia tersedia (>= 6 profil)');
+        const eduAll = await NS.db.getAll('edukasi_media');
+        const eduVideos = eduAll.filter((e) => e.tipe === 'video');
+        assert(eduAll.some((e) => e.urlOrPreset === 'rom_lansia') && eduAll.some((e) => e.urlOrPreset === 'senam_lansia'),
+          'Materi edukasi Latihan ROM & Senam Lansia tersedia di IndexedDB');
+        assert(
+          eduVideos.length >= 5 &&
+          eduVideos.every((v) => Array.isArray(v.langkahDetail) && v.langkahDetail.length >= 4 && v.langkahDetail.every((s) => s.narasi && s.layarTeks && s.animKey && s.audioUrl && s.audioDur > 0)),
+          'Semua 5 video edukasi memiliki panduan langkah detail, audio suara Indonesia (MP3), durasi menit, dan animasi khusus'
+        );
+
+        const ptgSess = await NS.auth.loginPetugas('petugas1', 'silansia');
+        assert(ptgSess.role === 'petugas', 'Login petugas berhasil');
+
+        const lnsSess = await NS.auth.loginLansia({
+          nama: 'siti aminah',
+          tanggalLahir: '1958-04-12',
+          alamat: 'jl melati no 12'
+        });
+        assert(lnsSess.role === 'lansia' && lnsSess.nama === 'Siti Aminah',
+          'Login lansia menggunakan Nama + Tanggal Lahir + Alamat (case-insensitive) berhasil');
+
+        let badLansiaFailed = false;
+        try {
+          await NS.auth.loginLansia({ nama: 'Siti Aminah', tanggalLahir: '1960-01-01', alamat: 'Jl. Melati' });
+        } catch (_e) {
+          badLansiaFailed = true;
+        }
+        assert(badLansiaFailed, 'Login lansia dengan tanggal lahir salah ditolak dengan benar');
+
+        // 2b. Registrasi Akun Baru (Lansia & Petugas) + Duplikasi
+        const testUname = `uji_ptg_${Date.now()}`;
+        const regPtg = await NS.auth.registerPetugas({
+          nama: 'Ns. Uji Coba',
+          jabatan: 'Perawat',
+          puskesmas: 'Puskesmas Uji',
+          username: testUname,
+          password: 'password123',
+          confirmPassword: 'password123'
+        });
+        assert(regPtg.role === 'petugas' && regPtg.nama === 'Ns. Uji Coba', 'Daftar akun petugas baru berhasil dan langsung masuk');
+        await NS.db.remove('users_petugas', regPtg.userId);
+
+        const regLns = await NS.auth.registerLansia({
+          nama: 'Ibu Uji Lansia',
+          tanggalLahir: '1959-05-10',
+          jenisKelamin: 'P',
+          alamat: 'Jl. Uji Sehat No. 9',
+          posbindu: 'Posbindu Melati 1'
+        });
+        assert(regLns.role === 'lansia' && regLns.nama === 'Ibu Uji Lansia', 'Daftar akun lansia baru berhasil dan langsung masuk');
+        await NS.db.remove('lansia_profiles', regLns.userId);
+        NS.auth.logout();
+
+        // 3. Export PDF Binary Verification
+        const sampleLansia = lansiaAll[0];
+        const sampleExams = await NS.db.getByIndex('pemeriksaan', 'lansiaId', sampleLansia.id);
+        const pdfBytes = NS.exportPdf.buildIndividuPdfBytes(sampleLansia, sampleExams, [], {
+          dietSummary: 'Pola Makan Sehat (90/100)',
+          safetySummary: '83% - Cukup Aman'
+        });
+        const pdfText = new TextDecoder().decode(pdfBytes);
+        assert(pdfText.startsWith('%PDF-1.4') && pdfText.includes('xref') && pdfText.endsWith('%%EOF'),
+          'Generator PDF Individu menghasilkan struktur PDF 1.4 valid (%PDF-1.4 ... xref ... %%EOF)');
+
+        const rekapPdf = NS.exportPdf.buildRekapPdfBytes([{
+          tanggal: '2026-12-01', lansiaNama: 'Siti Aminah', usia: 68, jenisKelamin: 'P',
+          posbindu: 'Posbindu Melati 1', sistolik: 134, diastolik: 84, imt: 25.2,
+          gulaDarah: 124, jenisGula: 'GDS', asamUrat: 5.2, kolesterol: 208,
+          overallLabel: 'Waspada', statusRisiko: 'kuning'
+        }], 'Desember 2026', { total: 1, hijau: 0, kuning: 1, merah: 0 });
+        assert(new TextDecoder().decode(rekapPdf).startsWith('%PDF-1.4'),
+          'Generator PDF Rekap menghasilkan PDF valid');
+
+        // 4. Export Excel (.xlsx) OOXML & ZIP Signature Verification
+        const xlsxBytes = NS.exportExcel.buildIndividuExcelBytes(sampleLansia, sampleExams, [], {
+          dietSummary: 'Pola Makan Sehat (90/100)',
+          safetySummary: '83% - Cukup Aman'
+        });
+        const hasZipHeader = xlsxBytes[0] === 0x50 && xlsxBytes[1] === 0x4b && xlsxBytes[2] === 0x03 && xlsxBytes[3] === 0x04;
+        const xlsxStr = new TextDecoder().decode(xlsxBytes);
+        assert(
+          hasZipHeader &&
+          xlsxStr.includes('[Content_Types].xml') &&
+          xlsxStr.includes('xl/workbook.xml') &&
+          xlsxStr.includes('xl/sharedStrings.xml') &&
+          xlsxStr.includes('xl/worksheets/sheet1.xml'),
+          'Generator Excel (.xlsx) menghasilkan arsip ZIP OOXML valid lengkap dengan workbook, styles, sharedStrings, dan worksheet'
+        );
+      } catch (err) {
+        failed += 1;
+        const li = document.createElement('li');
+        li.innerHTML = `<span class="fail">[ERROR]</span> ${err.message}`;
+        resultsEl.appendChild(li);
+      }
+
+      summaryEl.textContent = `Hasil Uji Otomatis: ${passed} PASS, ${failed} FAIL`;
+      summaryEl.className = `summary ${failed === 0 ? 'ok' : 'bad'}`;
+      window.__SILANSIA_TEST_RESULT__ = { passed, failed };
+    });
+  </script>
+</body>
+</html>
